@@ -1,0 +1,174 @@
+# diyHue Entertainment receiver for the SK6812 LED Controller (ESP32-C3)
+#
+# Receives the diyHue Entertainment stream (UDP port 2100, 4 bytes per light: number, R, G, B)
+# and splits one SK6812 RGBW strip into three segments, like diyHue's native_multi firmware.
+# Proof of concept: it does NOT yet answer diyHue's HTTP API (/detect, /state), so the
+# bridge cannot discover it. Use tools/udp_test.py to feed it test frames.
+# For a complete diyHue light, see diyhue-native-multi.yaml.
+#
+# LED output: i2s_clockless_led_strip (ESPHome >= 2026.11) sends the frame via I2S + DMA.
+# Alternatives tested on the same board (see docs/flicker-test.md):
+#   - esp32_rmt_led_strip: flickers under Wi-Fi load on the single-core C3
+#   - esp32_spi_led_strip (this repo, components/): SPI2 + DMA, works on older ESPHome too
+substitutions:
+  name: sk6812-poc
+  num_leds: "80"
+  seg1_end: "25"   # light 0: LED 0..24, light 1: 25..54, light 2: 55..79
+  seg2_end: "55"
+
+esphome:
+  name: ${name}
+  friendly_name: SK6812 PoC
+  comment: diyHue Entertainment PoC (I2S DMA)
+
+# Only needed for the esp32_spi_led_strip alternative:
+# external_components:
+#   - source: github://jowi24/esphome-sk6812-led-controller
+#     components: [esp32_spi_led_strip]
+
+esp32:
+  variant: esp32c3
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: SK6812 PoC Fallback
+
+captive_portal:
+
+web_server:
+  port: 80
+
+ota:
+  - platform: web_server   # curl -F "firmware=@firmware.ota.bin" http://<ip>/update
+
+debug:
+  update_interval: 5s
+
+status_led:
+  pin: GPIO7
+
+# P-MOSFET cuts power to the strip while it is off (SK6812 draw current even when dark)
+power_supply:
+  - id: strip_power
+    pin: GPIO4
+    enable_time: 5ms
+    keep_on_time: 1s
+
+globals:
+  - id: ent_active
+    type: bool
+    initial_value: "false"
+  - id: ent_last
+    type: uint32_t
+    initial_value: "0"
+  - id: udp_packets
+    type: uint32_t
+    initial_value: "0"
+  - id: udp_bad
+    type: uint32_t
+    initial_value: "0"
+
+udp:
+  port: 2100
+  on_receive:
+    - lambda: |-
+        if (data.size() < 4 || data.size() % 4 != 0) { id(udp_bad)++; return; }
+        id(udp_packets)++;
+        id(ent_last) = millis();
+        if (!id(ent_active)) {
+          id(ent_active) = true;
+          auto call = id(strip).turn_on();
+          call.set_brightness(1.0f);
+          call.set_transition_length(0);
+          call.set_effect("Entertainment");
+          call.perform();
+        }
+        static uint8_t rgb[3][3] = {};
+        for (size_t i = 0; i + 3 < data.size(); i += 4) {
+          uint8_t l = data[i];
+          if (l > 2) continue;
+          rgb[l][0] = data[i + 1]; rgb[l][1] = data[i + 2]; rgb[l][2] = data[i + 3];
+        }
+        auto &it = *id(strip_out);
+        for (int p = 0; p < it.size(); p++) {
+          uint8_t l = p < ${seg1_end} ? 0 : (p < ${seg2_end} ? 1 : 2);
+          it[p] = Color(rgb[l][0], rgb[l][1], rgb[l][2], 0);
+        }
+        it.schedule_show();
+
+# Stream ended: switch off after 1.5 s without packets (same timeout as the diyHue firmware)
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (id(ent_active) && millis() - id(ent_last) > 1500) {
+            id(ent_active) = false;
+            auto call = id(strip).turn_off();
+            call.set_transition_length(500);
+            call.perform();
+          }
+
+light:
+  - platform: i2s_clockless_led_strip
+    # platform: esp32_spi_led_strip   # alternative, see external_components above
+    id: strip
+    output_id: strip_out
+    name: "LED strip"
+    pin: GPIO10
+    channel_colors: GRBW
+    num_leds: ${num_leds}
+    power_supply: strip_power
+    gamma_correct: 1.0   # diyHue sends final RGB values
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    effects:
+      # The UDP handler writes the pixels; this effect only keeps LightState from overwriting them
+      - addressable_lambda:
+          name: Entertainment
+          update_interval: 1h
+          lambda: "(void) it;"
+
+sensor:
+  - platform: template
+    name: "UDP packets/s"
+    unit_of_measurement: "1/s"
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      static uint32_t last = 0;
+      uint32_t n = id(udp_packets);
+      float r = (n - last) / 5.0f;
+      last = n;
+      return r;
+  - platform: template
+    name: "UDP packets total"
+    update_interval: 5s
+    lambda: 'return id(udp_packets);'
+  - platform: template
+    name: "UDP invalid"
+    update_interval: 5s
+    lambda: 'return id(udp_bad);'
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 10s
+  - platform: debug
+    loop_time:
+      name: "Loop time"
+    free:
+      name: "Free heap"
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 5s
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: "Reset reason"

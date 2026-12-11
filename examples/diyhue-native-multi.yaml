@@ -1,0 +1,278 @@
+# diyHue light for the SK6812 LED Controller (ESP32-C3)
+#
+# The board behaves like diyHue's Arduino firmware "Generic_SK6812_Strip" (protocol native_multi,
+# model LST002): one SK6812 RGBW strip, split into three lights. diyHue discovers it by IP
+# (GET /detect), controls each light (GET/PUT /state) and streams Entertainment to UDP port 2100.
+# The three lights also show up in Home Assistant through the native API.
+#
+# Replacing an Arduino board: keep the same ESP (diyHue matches lights by MAC, light number and
+# model ID), the same number of lights and their order. diyHue then keeps its light IDs, and so
+# does the Hue Sync / Ambilight+Hue setup that uses them.
+#
+# LED output: i2s_clockless_led_strip (ESPHome >= 2026.11), I2S + DMA, no flicker under Wi-Fi load.
+substitutions:
+  name: sk6812-tv
+  friendly_name: TV Ambilight
+  diyhue_name: Hue SK6812 strip TV   # name in diyHue, max. 32 characters
+  num_leds: "80"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+external_components:
+  - source: github://jowi24/esphome-sk6812-led-controller
+    components: [diyhue_native_multi, husb238_pd]
+
+esp32:
+  variant: esp32c3
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: SK6812 Fallback
+
+captive_portal:
+
+# Required: diyHue talks HTTP on port 80. The ESPHome web UI keeps working next to it.
+web_server:
+  port: 80
+
+status_led:
+  pin: GPIO7
+
+# P-MOSFET cuts power to the strip while every LED is dark (SK6812 draw current even when off)
+power_supply:
+  - id: strip_power
+    pin: GPIO4
+    enable_time: 5ms
+    keep_on_time: 1s
+
+udp:
+  id: diyhue_udp
+  port: 2100
+
+# USB-PD: HUSB238 on GPIO1 (SDA) / GPIO0 (SCL). The chosen voltage is stored and requested after boot.
+i2c:
+  sda: GPIO1
+  scl: GPIO0
+  frequency: 100kHz
+
+husb238_pd:
+  voltage:
+    name: "USB-PD voltage"
+  contract_power:
+    name: "USB-PD power"
+  status:
+    name: "USB-PD status"
+  source_capabilities:
+    name: "USB-PD source offers"
+
+diyhue_native_multi:
+  id: diyhue
+  udp_id: diyhue_udp
+  name: ${diyhue_name}
+  # Order = light number in diyHue (1, 2, 3) and in the Entertainment packet (0, 1, 2)
+  lights: [light_1, light_2, light_3]
+  # model_id: LST002            # default
+  # light_type: sk6812_strip    # default, reported in /detect
+  # entertainment_timeout: 1500ms
+
+light:
+  # Whole strip, only the base for the three lights
+  - platform: i2s_clockless_led_strip
+    id: strip
+    name: "LED strip"
+    internal: true
+    pin: GPIO10
+    channel_colors: GRBW
+    num_leds: ${num_leds}
+    power_supply: strip_power
+    gamma_correct: 1.0
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+
+  # diyHue sends linear values, so gamma_correct 1.0 (like the Arduino firmware)
+  - platform: partition
+    id: light_1
+    name: "Right"
+    gamma_correct: 1.0
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 400ms
+    segments:
+      - id: strip
+        from: 0
+        to: 24
+  - platform: partition
+    id: light_2
+    name: "Center"
+    gamma_correct: 1.0
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 400ms
+    segments:
+      - id: strip
+        from: 25
+        to: 54
+  - platform: partition
+    id: light_3
+    name: "Left"
+    gamma_correct: 1.0
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 400ms
+    segments:
+      - id: strip
+        from: 55
+        to: 79
+
+# Entertainment calibration, adjustable in Home Assistant (stream only)
+number:
+  - platform: template
+    name: "Ambilight gain red"
+    entity_category: config
+    min_value: 0
+    max_value: 1.5
+    step: 0.01
+    initial_value: 1.0
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_gain(0, x);
+  - platform: template
+    name: "Ambilight gain green"
+    entity_category: config
+    min_value: 0
+    max_value: 1.5
+    step: 0.01
+    initial_value: 0.78
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_gain(1, x);
+  - platform: template
+    name: "Ambilight gain blue"
+    entity_category: config
+    min_value: 0
+    max_value: 1.5
+    step: 0.01
+    initial_value: 0.44
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_gain(2, x);
+  - platform: template
+    name: "Ambilight blend"
+    entity_category: config
+    unit_of_measurement: LEDs
+    min_value: 0
+    max_value: 30
+    step: 1
+    initial_value: 10
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_blend_leds(x);
+  - platform: template
+    name: "Ambilight mix red to green (red more orange)"
+    entity_category: config
+    min_value: -0.5
+    max_value: 0.5
+    step: 0.01
+    initial_value: 0.06
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_mix(1, 0, x);
+  - platform: template
+    name: "Ambilight mix green to red (green more yellow)"
+    entity_category: config
+    min_value: -0.5
+    max_value: 0.5
+    step: 0.01
+    initial_value: 0.4
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_mix(0, 1, x);
+  - platform: template
+    name: "Ambilight mix blue to red (blue without violet)"
+    entity_category: config
+    min_value: -0.5
+    max_value: 0.5
+    step: 0.01
+    initial_value: -0.17
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_mix(0, 2, x);
+  - platform: template
+    name: "Ambilight mix red to blue (red without purple)"
+    entity_category: config
+    min_value: -0.5
+    max_value: 0.5
+    step: 0.01
+    initial_value: -0.1
+    optimistic: true
+    restore_value: true
+    on_value:
+      - lambda: id(diyhue).set_stream_mix(2, 0, x);
+
+binary_sensor:
+  - platform: template
+    name: "Entertainment active"
+    entity_category: diagnostic
+    lambda: 'return id(diyhue).is_entertainment_active();'
+
+sensor:
+  # VBUS via 100k/10k divider on GPIO3: sampled every 50 ms, average and minimum reported every second
+  - platform: adc
+    id: vbus_raw
+    pin: GPIO3
+    attenuation: 12db
+    samples: 4
+    update_interval: 50ms
+    internal: true
+    filters:
+      - multiply: 11.0
+  - platform: copy
+    source_id: vbus_raw
+    name: "VBUS"
+    unit_of_measurement: V
+    device_class: voltage
+    accuracy_decimals: 2
+    filters:
+      - sliding_window_moving_average:
+          window_size: 20
+          send_every: 20
+  - platform: copy
+    source_id: vbus_raw
+    name: "VBUS minimum"
+    unit_of_measurement: V
+    device_class: voltage
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    filters:
+      - min:
+          window_size: 20
+          send_every: 20
+  - platform: template
+    name: "Entertainment packets"
+    update_interval: 10s
+    entity_category: diagnostic
+    lambda: 'return id(diyhue).get_udp_packets();'
+  - platform: template
+    name: "diyHue commands"
+    update_interval: 10s
+    entity_category: diagnostic
+    lambda: 'return id(diyhue).get_http_commands();'

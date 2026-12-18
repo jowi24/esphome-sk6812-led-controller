@@ -40,8 +40,26 @@ on older ESPHome versions, or if the I2S peripheral is already taken.
 | [components/husb238_pd](components/husb238_pd) | USB-PD voltage selection with the HUSB238 (select entity, stored across reboots) |
 | [components/esp32_spi_led_strip](components/esp32_spi_led_strip) | Addressable light platform for SK6812/WS2812 via SPI + DMA |
 | [tools/udp_test.py](tools/udp_test.py) | Sends diyHue Entertainment frames, optionally with extra Wi-Fi load |
+| [tools/testbilder](tools/testbilder) | Full-screen test images (1920×1080 PNG) for calibrating the strip's colors against the wall |
 | [docs/migrating-from-arduino.md](docs/migrating-from-arduino.md) | Moving a board from diyHue's Arduino firmware to ESPHome over Wi-Fi, without a new TV setup |
 | [docs/flicker-test.md](docs/flicker-test.md) | Test method and results |
+
+## Test images for color calibration
+
+[tools/testbilder](tools/testbilder) holds plain full-screen images to play on the TV (Kodi, USB stick,
+any media player) while you set the calibration numbers of the example (gain, mix, blend) live in Home
+Assistant. Compare the strip with the wall behind the TV by eye, with the TV's ambilight switched on:
+
+| File | Shows | Use |
+|---|---|---|
+| `01_streifen_rgb.png` | left red, middle green, right blue | segments assigned correctly; blend between segments |
+| `02_weiss.png` | white (255/255/255) | white balance (gain): the strip should look as neutral as the wall |
+| `03_grau50.png` | 50 % gray (128/128/128) | control for the white balance; gray must look just as neutral |
+| `04_rot.png`, `05_gruen.png`, `06_blau.png` | pure red, green, blue | primaries (mix): compare the hue of strip and wall |
+| `07_verlauf_rot_blau.png` | gradient red → blue | too purple or too pink in the transition |
+
+Film the comparison with a fixed camera white balance, otherwise the camera evens out the very
+difference you are looking at.
 
 ## esp32_spi_led_strip
 

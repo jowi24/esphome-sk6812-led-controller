@@ -41,6 +41,8 @@ ota:
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
+  # Required for streaming: the default (light sleep) causes dropouts in the Entertainment stream
+  power_save_mode: none
   ap:
     ssid: SK6812 Fallback
 

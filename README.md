@@ -36,6 +36,7 @@ on older ESPHome versions, or if the I2S peripheral is already taken.
 |---|---|
 | [examples/diyhue-native-multi.yaml](examples/diyhue-native-multi.yaml) | Full diyHue light: one strip as three lights (25/30/25 LEDs), discovered and controlled by diyHue, Entertainment, Home Assistant |
 | [examples/diyhue-entertainment-poc.yaml](examples/diyhue-entertainment-poc.yaml) | Earlier proof of concept: Entertainment stream only (UDP 2100), no diyHue HTTP API |
+| [examples/bed-light-15v.yaml](examples/bed-light-15v.yaml) | Bed light with 180 LEDs, without diyHue or custom components: requests 15 V, stays dark with an unsuitable charger, survives chargers that cut power on an early request |
 | [components/diyhue_native_multi](components/diyhue_native_multi) | diyHue `native_multi` protocol: `/detect`, `/state`, `/config` and the Entertainment stream |
 | [components/husb238_pd](components/husb238_pd) | USB-PD voltage selection with the HUSB238 (select entity, stored across reboots) |
 | [components/esp32_spi_led_strip](components/esp32_spi_led_strip) | Addressable light platform for SK6812/WS2812 via SPI + DMA |

@@ -1,0 +1,325 @@
+# Bed light on the SK6812 LED Controller (ESP32-C3, HUSB238), 180 x SK6812 GRBW
+#
+# Deliberately simple firmware for one fixed installation: it requests 15 V from the USB-C charger and
+# runs the strip without a brightness limit. Without 15 V / >= 3 A the strip stays locked (dark) and
+# "USB-PD error" reports a problem. Any USB-C PD charger with 15 V / 3 A works (usually 45 W and up).
+#
+# Measured: 100 % RGBW = 26.8 W at the wall, converter at 85 degrees C after 15 min (95 at 20 V).
+# For a different strip length, check the power budget first (see the hardware repository).
+substitutions:
+  name: bed-light
+  friendly_name: Bed Light
+  num_leds: "180"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  comment: SK6812 LED Controller v0.5
+  on_boot:
+    - priority: 600
+      then:
+        - script.execute: { id: boot_log_mark, flag: 0 }
+    - priority: -100
+      then:
+        - script.execute: { id: boot_log_mark, flag: 0x80 }
+        - script.execute: pd_15v
+
+esp32:
+  variant: esp32c3
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: Bed Light Fallback
+
+captive_portal:
+
+web_server:
+  port: 80
+
+status_led:
+  pin: GPIO7
+
+i2c:
+  id: pd_bus
+  sda: GPIO1
+  scl: GPIO0
+  frequency: 100kHz
+  scan: false
+
+# Strip switch (P-MOSFET): on while the light is on
+power_supply:
+  - id: strip_power
+    pin: GPIO4
+    enable_time: 5ms
+    keep_on_time: 1s
+
+globals:
+  # true once 15 V / >= 3 A are negotiated; until then the strip stays dark
+  - id: pd_ok
+    type: bool
+    initial_value: "false"
+
+script:
+  # Markers for the loop protection in pd_15v, in flash (survive resets): this and the previous boot,
+  # each with reset reason (bits 5:0), 0x80 = Wi-Fi connected, 0x40 = PD request finished. Synced
+  # immediately, because the resets happen before the normal flash write interval.
+  - id: boot_log_mark
+    mode: queued
+    parameters:
+      flag: int
+    then:
+      - lambda: |-
+          auto pref = global_preferences->make_preference<std::array<uint8_t, 2>>(0x42544D32UL);
+          std::array<uint8_t, 2> a{};
+          pref.load(&a);
+          if (flag == 0) {
+            a[1] = a[0];
+            a[0] = (uint8_t) esp_reset_reason();
+          } else {
+            a[0] |= (uint8_t) flag;
+          }
+          pref.save(&a);
+          global_preferences->sync();
+
+  # Request 15 V from the USB-PD charger (HUSB238 at I2C address 0x08)
+  - id: pd_15v
+    then:
+      # wait up to 3 s for the first PD contract (PD_STATUS0 bits 7:4 != 0)
+      - wait_until:
+          condition:
+            lambda: |-
+              uint8_t r = 0x00, v = 0;
+              return id(pd_bus)->write_readv(0x08, &r, 1, &v, 1) == i2c::ERROR_OK && (v >> 4) != 0;
+          timeout: 3s
+      # A 65 W Lenovo charger cuts VBUS if the request comes right after plugging in (10 power-on resets
+      # in a row -> safe mode). So request no earlier than 5 s after boot.
+      - wait_until:
+          condition:
+            lambda: 'return millis() > 5000;'
+      # PDO_SELECT (0x08) = 15 V (0x80), then GO_COMMAND (0x09) = 0x01.
+      # Skip the request if 15 V are already there, or if the previous boot lost power during it (now
+      # POWERON, before that Wi-Fi without PD). This prevents a reset loop; the strip then stays locked.
+      - lambda: |-
+          uint8_t r = 0x00, v = 0;
+          if (id(pd_bus)->write_readv(0x08, &r, 1, &v, 1) == i2c::ERROR_OK && (v >> 4) == 4) return;
+          auto pref = global_preferences->make_preference<std::array<uint8_t, 2>>(0x42544D32UL);
+          std::array<uint8_t, 2> a{};
+          if (pref.load(&a) && (a[0] & 0x3F) == ESP_RST_POWERON && (a[1] & 0xC0) == 0x80) {
+            ESP_LOGE("pd", "Previous boot lost power during the 15 V request - skipping the request this time");
+            return;
+          }
+          uint8_t sel[2] = {0x08, 0x80}, go[2] = {0x09, 0x01};
+          id(pd_bus)->write_readv(0x08, sel, 2, nullptr, 0);
+          id(pd_bus)->write_readv(0x08, go, 2, nullptr, 0);
+      # wait up to 3 s for 15 V
+      - wait_until:
+          condition:
+            lambda: |-
+              uint8_t r = 0x00, v = 0;
+              return id(pd_bus)->write_readv(0x08, &r, 1, &v, 1) == i2c::ERROR_OK && (v >> 4) == 4;
+          timeout: 3s
+      - delay: 200ms
+      # Check: 15 V (PD_STATUS0 bits 7:4 = 4) and at least 3 A (bits 3:0 >= 10)?
+      - lambda: |-
+          uint8_t r = 0x00, s0 = 0;
+          bool ok = id(pd_bus)->write_readv(0x08, &r, 1, &s0, 1) == i2c::ERROR_OK
+                    && (s0 >> 4) == 4 && (s0 & 0x0F) >= 10;
+          id(pd_ok) = ok;
+          id(pd_error).publish_state(!ok);
+          if (ok) {
+            id(strip_out)->set_correction(1, 1, 1, 1);   // unlock the strip
+          } else {
+            ESP_LOGE("pd", "No 15 V / 3 A from the charger (PD_STATUS0 = 0x%02X) - LED strip locked", s0);
+            auto call = id(strip).turn_off();
+            call.perform();
+          }
+      - component.update: pd_contract
+      - script.execute: { id: boot_log_mark, flag: 0x40 }
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+  - platform: uptime
+    name: Uptime
+  - platform: adc
+    name: "VBUS"
+    pin: GPIO3
+    attenuation: 12db
+    samples: 16
+    update_interval: 10s
+    accuracy_decimals: 1
+    filters:
+      - multiply: 11.0   # divider 100k/10k
+
+text_sensor:
+  # negotiated voltage/current, e.g. "15 V / 3 A"
+  - platform: template
+    id: pd_contract
+    name: "USB-PD contract"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      static const uint8_t VOLTS[7] = {0, 5, 9, 12, 15, 18, 20};
+      static const char *const AMP[16] = {"0.5", "0.7", "1", "1.25", "1.5", "1.75", "2", "2.25",
+                                          "2.5", "2.75", "3", "3.25", "3.5", "4", "4.5", "5"};
+      uint8_t r = 0x00, s0 = 0;
+      if (id(pd_bus)->write_readv(0x08, &r, 1, &s0, 1) != i2c::ERROR_OK) return {"I2C error"};
+      if ((s0 >> 4) == 0 || (s0 >> 4) > 6) return {"no PD"};
+      char buf[24];
+      snprintf(buf, sizeof(buf), "%u V / %s A", VOLTS[s0 >> 4], AMP[s0 & 0x0F]);
+      return {buf};
+
+binary_sensor:
+  - platform: template
+    id: pd_error
+    name: "USB-PD error"
+    device_class: problem
+    entity_category: diagnostic
+  - platform: gpio
+    name: "PGOOD 5 V"
+    entity_category: diagnostic
+    pin: GPIO6   # R27 10k to 3.3 V, low = 5 V not ok
+  # ON/BOOT: short press = on, hold = brighter
+  - platform: gpio
+    id: button_on
+    internal: true
+    pin:
+      number: GPIO9
+      inverted: true
+      ignore_strapping_warning: true
+      mode: { input: true, pullup: true }
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      min_length: 20ms
+      max_length: 500ms
+      then:
+        - light.turn_on: strip
+    on_press:
+      - delay: 500ms
+      - if:
+          condition:
+            binary_sensor.is_on: button_on
+          then:
+            - light.turn_on: strip
+            - while:
+                condition:
+                  binary_sensor.is_on: button_on
+                then:
+                  - light.dim_relative:
+                      id: strip
+                      relative_brightness: 5%
+                      transition_length: 100ms
+                  - delay: 150ms
+  # OFF: short press = off, hold = darker
+  - platform: gpio
+    id: button_off
+    internal: true
+    pin:
+      number: GPIO8
+      inverted: true
+      ignore_strapping_warning: true
+      mode: { input: true, pullup: true }
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      min_length: 20ms
+      max_length: 500ms
+      then:
+        - light.turn_off: strip
+    on_press:
+      - delay: 500ms
+      - while:
+          condition:
+            binary_sensor.is_on: button_off
+          then:
+            - light.dim_relative:
+                id: strip
+                relative_brightness: -5%
+                transition_length: 100ms
+                brightness_limits:
+                  min_brightness: 2%
+            - delay: 150ms
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: strip
+    name: "LED strip"
+    pin: GPIO10
+    chipset: SK6812
+    channel_colors: GRBW
+    num_leds: ${num_leds}
+    power_supply: strip_power
+    output_id: strip_out
+    color_correct: [0%, 0%, 0%, 0%]   # dark until 15 V / 3 A are confirmed
+    on_turn_on:
+      - if:
+          condition:
+            lambda: 'return !id(pd_ok);'
+          then:
+            - logger.log:
+                level: WARN
+                format: "LED strip locked: no 15 V / 3 A from the charger"
+            - light.turn_off: strip
+    restore_mode: ALWAYS_OFF
+    effects:
+      - pulse:
+      - addressable_rainbow:
+      - lambda:
+          name: Sunrise
+          update_interval: 18s
+          lambda: |-
+            static int brightness = 0;
+            if (initial_run) {
+              brightness = 0;
+            }
+            if (brightness < 100) {
+              auto call = id(strip).turn_on();
+              brightness += 1;
+              call.set_brightness(brightness / 100.0);
+              call.perform();
+            } else {
+              auto call = id(strip).turn_off();
+            }
+      - addressable_lambda:
+          name: "Sunrise 2.0"
+          update_interval: 10s
+          lambda: |-
+            static int step = 0;
+            static int count = 0;
+            if (initial_run) {
+              count = 0;
+            }
+            step = count / 6;
+            if (step < 10) {
+              for (int i = step; i < it.size() - 1; i+=10) {
+                it[i] = Color(0, 0, 0, 30);
+              }
+            } else if (step < 30) {
+              int b = (step-9)*11+30;
+              for (int i = 0; i < it.size() - 1; i++) {
+                it[i] = Color(0, 0, 0, b);
+              }
+            }
+            count += 1;
+      - addressable_lambda:
+          name: "Night light"
+          update_interval: 1s
+          lambda: |-
+            for (int i = 0; i < it.size() - 1; i+=10) {
+              it[i] = Color(0, 0, 30, 30);
+            }
